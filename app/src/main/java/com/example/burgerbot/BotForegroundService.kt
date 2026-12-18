@@ -66,11 +66,12 @@ class BotForegroundService : Service() {
     private var captureThread: HandlerThread? = null
     private var captureHandler: Handler? = null
 
-    private val tapCooldownMs = 320L
-    private val movingScanYPercent = 0.545f
-    private val baseScanYPercent = 0.585f
-    private val edgeTolerancePx = 42
-    private val colorDiffThreshold = 125
+    // ڕێکخستنەکانی ئەم قۆناغە (پەنیر/سۆس لەسەر ستاکی گۆشت و نان)
+    private val tapCooldownMs = 380L
+    private val movingScanYPercent = 0.525f
+    private val baseScanYPercent = 0.575f
+    private val edgeTolerancePx = 30
+    private val colorDiffThreshold = 115
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -183,7 +184,6 @@ class BotForegroundService : Service() {
         val bgG = gSum / bgOffsets.size
         val bgB = bSum / bgOffsets.size
 
-        // تەنها درێژترین کۆمەڵەی یەکبەدوایەک (دژە کاشی) دەگرێت
         var currentStart = -1
         var currentLen = 0
         var bestStart = -1
@@ -212,9 +212,9 @@ class BotForegroundService : Service() {
             bestEnd = endX - step
         }
 
-        if (bestStart == -1 || bestEnd <= bestStart || bestLen < 12) return null
+        if (bestStart == -1 || bestEnd <= bestStart || bestLen < 10) return null
         val width = bestEnd - bestStart
-        if (width < screenWidth * 0.20f || width > screenWidth * 0.68f) return null
+        if (width < screenWidth * 0.18f || width > screenWidth * 0.72f) return null
         return Pair(bestStart, bestEnd)
     }
 

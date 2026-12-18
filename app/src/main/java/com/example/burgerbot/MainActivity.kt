@@ -128,15 +128,10 @@ class MainActivity : AppCompatActivity() {
         val ovOk = Settings.canDrawOverlays(this)
         statusText.text = buildString {
             append("Accessibility: ")
-            append(if (accOk) "✅ چالاکە
-" else "❌ ناچالاکە
-")
+            append(if (accOk) "✅ چالاکە\\n" else "❌ ناچالاکە\\n")
             append("Overlay (سەر شاشە): ")
-            append(if (ovOk) "✅ چالاکە
-" else "❌ ناچالاکە
-")
-            append("
-دوای چالاککردنی هەردووکیان، هەنگاوی ٣ دابگرە و بچۆ ناو یارییەکە.")
+            append(if (ovOk) "✅ چالاکە\\n" else "❌ ناچالاکە\\n")
+            append("\\nدوای چالاککردنی هەردووکیان، هەنگاوی ٣ دابگرە و بچۆ ناو یارییەکە.")
         }
     }
 }

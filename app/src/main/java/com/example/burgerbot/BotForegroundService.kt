@@ -18,6 +18,7 @@ import android.media.projection.MediaProjection
 import android.media.projection.MediaProjectionManager
 import android.os.Build
 import android.os.Handler
+import android.os.HandlerThread
 import android.os.IBinder
 import android.os.Looper
 import android.util.DisplayMetrics
@@ -55,17 +56,21 @@ class BotForegroundService : Service() {
     private var screenHeight = 2400
     private var screenDensity = 420
 
+    @Volatile
     private var isBotActive = false
     private var lastTapTime = 0L
-    private val mainHandler = Handler(Looper.getMainLooper())
 
-    // کاتی چاوەڕوانی نێوان دوو لێدان (بە میلی چرکە)
-    private val tapCooldownMs = 380L
-    // خاڵی جێگیری ناوەڕاستی ستوونەکە (لە شاشەی ستوونیدا)
-    private var targetCenterX = 540
-    // ڕێژەی بەرزایی شاشە کە پارچەکە تێیدا دەجوڵێت (نزیکەی 52% بۆ 59% لە شاشەی یارییەکە)
-    private var scanYPercent = 0.56f
-    private val tolerancePx = 22
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private var captureThread: HandlerThread? = null
+    private var captureHandler: Handler? = null
+
+    // ڕێکخستنە تایبەتەکانی ئەم یارییە (بەپێی سێ وێنەکە)
+    private val tapCooldownMs = 420L
+    private val movingScanYPercent = 0.545f   // پارچەی سەرەوە (جوڵاو)
+    private val baseScanYPercent = 0.585f     // پارچەی خوارەوە (جێگیر)
+    private val edgeTolerancePx = 18          // جیاوازی ڕێگەپێدراوی لێواری چەپ و ڕاست
+    private val colorDiffThreshold = 110
+    private val tapDelayMs = 15L              // کەمترین دواکەوتن بۆ گەیشتنی gesture
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -81,7 +86,9 @@ class BotForegroundService : Service() {
         screenWidth = metrics.widthPixels
         screenHeight = metrics.heightPixels
         screenDensity = metrics.densityDpi
-        targetCenterX = screenWidth / 2
+
+        captureThread = HandlerThread("BurgerBotCaptureThread").apply { start() }
+        captureHandler = Handler(captureThread!!.looper)
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -91,7 +98,7 @@ class BotForegroundService : Service() {
                 return START_NOT_STICKY
             }
             ACTION_START -> {
-                val notification = buildNotification("BurgerBot چالاکە - ئامادەی یاری")
+                val notification = buildNotification("BurgerBot چالاکە - چاوەڕوانی =")
                 startForeground(101, notification)
 
                 val resultCode = intent.getIntExtra(EXTRA_RESULT_CODE, Activity.RESULT_CANCELED)
@@ -135,7 +142,7 @@ class BotForegroundService : Service() {
             DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
             imageReader?.surface,
             null,
-            mainHandler
+            captureHandler
         )
 
         imageReader?.setOnImageAvailableListener({ reader ->
@@ -147,7 +154,39 @@ class BotForegroundService : Service() {
             } finally {
                 image.close()
             }
-        }, mainHandler)
+        }, captureHandler)
+    }
+
+    private fun findEdges(bitmap: Bitmap, y: Int): Pair<Int, Int>? {
+        val startX = (screenWidth * 0.14f).toInt()
+        val endX = (screenWidth * 0.86f).toInt()
+        val step = 4
+
+        // باکگراوندی هەمان هێڵ بە تێکڕای دوو لێواری دوور وەردەگیرێت
+        val bgLeft = bitmap.getPixel((screenWidth * 0.05f).toInt(), y)
+        val bgRight = bitmap.getPixel((screenWidth * 0.95f).toInt(), y)
+        val bgR = (Color.red(bgLeft) + Color.red(bgRight)) / 2
+        val bgG = (Color.green(bgLeft) + Color.green(bgRight)) / 2
+        val bgB = (Color.blue(bgLeft) + Color.blue(bgRight)) / 2
+
+        var minX = -1
+        var maxX = -1
+        var hits = 0
+
+        for (x in startX until endX step step) {
+            val p = bitmap.getPixel(x, y)
+            val diff = abs(Color.red(p) - bgR) + abs(Color.green(p) - bgG) + abs(Color.blue(p) - bgB)
+            if (diff > colorDiffThreshold) {
+                if (minX == -1) minX = x
+                maxX = x
+                hits++
+            }
+        }
+
+        if (minX == -1 || maxX <= minX || hits < 8) return null
+        val width = maxX - minX
+        if (width < screenWidth * 0.18f || width > screenWidth * 0.72f) return null
+        return Pair(minX, maxX)
     }
 
     private fun analyzeFrame(image: android.media.Image) {
@@ -159,50 +198,44 @@ class BotForegroundService : Service() {
         val pixelStride = plane.pixelStride
         val rowStride = plane.rowStride
         val rowPadding = rowStride - pixelStride * screenWidth
-
         val bitmapWidth = screenWidth + rowPadding / pixelStride
+
         val bitmap = Bitmap.createBitmap(bitmapWidth, screenHeight, Bitmap.Config.ARGB_8888)
         bitmap.copyPixelsFromBuffer(buffer)
 
-        // ناوچەی پشکنین: هێڵی ئاسۆیی لە نزیک لێواری پارچە جوڵاوەکە
-        val yScan = (screenHeight * scanYPercent).toInt().coerceIn(10, screenHeight - 10)
-        // خاڵی باکگراوند (دیوارەکەی پشتەوە) بۆ بەراوردکردنی ڕەنگ
-        val bgPixel = bitmap.getPixel((screenWidth * 0.08f).toInt(), yScan)
-        val bgR = Color.red(bgPixel)
-        val bgG = Color.green(bgPixel)
-        val bgB = Color.blue(bgPixel)
+        val movingY = (screenHeight * movingScanYPercent).toInt().coerceIn(10, screenHeight - 10)
+        val baseY = (screenHeight * baseScanYPercent).toInt().coerceIn(10, screenHeight - 10)
 
-        var minX = -1
-        var maxX = -1
-
-        // گەڕان بەدوای لێواری چەپ و ڕاستی پارچە جوڵاوەکە
-        val step = 6
-        val startX = (screenWidth * 0.12f).toInt()
-        val endX = (screenWidth * 0.88f).toInt()
-
-        for (x in startX until endX step step) {
-            val p = bitmap.getPixel(x, yScan)
-            val diff = abs(Color.red(p) - bgR) + abs(Color.green(p) - bgG) + abs(Color.blue(p) - bgB)
-            // ئەگەر جیاوازی ڕەنگ لە باکگراوند زۆر بوو، واتە پارچەکە لێرەیە
-            if (diff > 95) {
-                if (minX == -1) minX = x
-                maxX = x
-            }
-        }
+        val movingEdges = findEdges(bitmap, movingY)
+        val baseEdges = findEdges(bitmap, baseY)
 
         bitmap.recycle()
 
-        if (minX != -1 && maxX - minX > screenWidth * 0.12f) {
-            val pieceCenterX = (minX + maxX) / 2
-            val distanceToCenter = abs(pieceCenterX - targetCenterX)
+        if (movingEdges == null || baseEdges == null) {
+            mainHandler.post { statusLabel?.text = "چاوەڕوانی پارچە" }
+            return
+        }
 
-            if (distanceToCenter <= tolerancePx) {
-                lastTapTime = now
-                val tapY = screenHeight * 0.75f
-                BotAccessibilityService.instance?.tapAt(targetCenterX.toFloat(), tapY)
-                mainHandler.post {
-                    statusLabel?.text = "Tap! (Δ=${distanceToCenter}px)"
-                }
+        val (mLeft, mRight) = movingEdges
+        val (bLeft, bRight) = baseEdges
+
+        val leftDiff = abs(mLeft - bLeft)
+        val rightDiff = abs(mRight - bRight)
+        val maxDiff = maxOf(leftDiff, rightDiff)
+
+        if (leftDiff <= edgeTolerancePx && rightDiff <= edgeTolerancePx) {
+            lastTapTime = now
+            val tapX = ((bLeft + bRight) / 2f)
+            val tapY = screenHeight * 0.75f
+            captureHandler?.postDelayed({
+                BotAccessibilityService.instance?.tapAt(tapX, tapY)
+            }, tapDelayMs)
+            mainHandler.post {
+                statusLabel?.text = "TAP (= L:${leftDiff} R:${rightDiff})"
+            }
+        } else {
+            mainHandler.post {
+                statusLabel?.text = "L:${leftDiff} R:${rightDiff}"
             }
         }
     }
@@ -239,7 +272,7 @@ class BotForegroundService : Service() {
                 if (isBotActive) {
                     text = "STOP"
                     setBackgroundColor(Color.parseColor("#C62828"))
-                    statusLabel?.text = "چالاکە..."
+                    statusLabel?.text = "چاودێری..."
                 } else {
                     text = "START"
                     setBackgroundColor(Color.parseColor("#2E7D32"))
@@ -289,7 +322,6 @@ class BotForegroundService : Service() {
             y = 180
         }
 
-        // ڕێگەدان بە جوڵاندنی دوگمەکە لەسەر شاشە
         container.setOnTouchListener(object : View.OnTouchListener {
             private var initialX = 0
             private var initialY = 0
@@ -352,6 +384,7 @@ class BotForegroundService : Service() {
         virtualDisplay?.release()
         imageReader?.close()
         mediaProjection?.stop()
+        captureThread?.quitSafely()
         floatingView?.let { windowManager?.removeView(it) }
         floatingView = null
         super.onDestroy()

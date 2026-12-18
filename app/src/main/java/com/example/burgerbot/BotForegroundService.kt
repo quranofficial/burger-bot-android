@@ -66,11 +66,11 @@ class BotForegroundService : Service() {
     private var captureThread: HandlerThread? = null
     private var captureHandler: Handler? = null
 
-    private val tapCooldownMs = 250L
+    private val tapCooldownMs = 320L
     private val movingScanYPercent = 0.545f
     private val baseScanYPercent = 0.585f
-    private val edgeTolerancePx = 26
-    private val colorDiffThreshold = 110
+    private val edgeTolerancePx = 42
+    private val colorDiffThreshold = 125
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -157,35 +157,65 @@ class BotForegroundService : Service() {
         }, captureHandler)
     }
 
+    private fun avgColor(bitmap: Bitmap, x: Int, y: Int): Triple<Int, Int, Int> {
+        val safeX = x.coerceIn(0, bitmap.width - 1)
+        val safeY = y.coerceIn(0, bitmap.height - 1)
+        val p = bitmap.getPixel(safeX, safeY)
+        return Triple(Color.red(p), Color.green(p), Color.blue(p))
+    }
+
     private fun findEdges(bitmap: Bitmap, y: Int): Pair<Int, Int>? {
-        val startX = (screenWidth * 0.14f).toInt()
-        val endX = (screenWidth * 0.86f).toInt()
+        val startX = (screenWidth * 0.16f).toInt()
+        val endX = (screenWidth * 0.84f).toInt()
         val step = 4
 
-        val bgLeft = bitmap.getPixel((screenWidth * 0.05f).toInt(), y)
-        val bgRight = bitmap.getPixel((screenWidth * 0.95f).toInt(), y)
-        val bgR = (Color.red(bgLeft) + Color.red(bgRight)) / 2
-        val bgG = (Color.green(bgLeft) + Color.green(bgRight)) / 2
-        val bgB = (Color.blue(bgLeft) + Color.blue(bgRight)) / 2
+        val bgOffsets = listOf(0.04f, 0.07f, 0.93f, 0.96f)
+        var rSum = 0
+        var gSum = 0
+        var bSum = 0
+        for (pct in bgOffsets) {
+            val (r, g, b) = avgColor(bitmap, (screenWidth * pct).toInt(), y)
+            rSum += r
+            gSum += g
+            bSum += b
+        }
+        val bgR = rSum / bgOffsets.size
+        val bgG = gSum / bgOffsets.size
+        val bgB = bSum / bgOffsets.size
 
-        var minX = -1
-        var maxX = -1
-        var hits = 0
+        // تەنها درێژترین کۆمەڵەی یەکبەدوایەک (دژە کاشی) دەگرێت
+        var currentStart = -1
+        var currentLen = 0
+        var bestStart = -1
+        var bestEnd = -1
+        var bestLen = 0
 
         for (x in startX until endX step step) {
-            val p = bitmap.getPixel(x, y)
-            val diff = abs(Color.red(p) - bgR) + abs(Color.green(p) - bgG) + abs(Color.blue(p) - bgB)
+            val (r, g, b) = avgColor(bitmap, x, y)
+            val diff = abs(r - bgR) + abs(g - bgG) + abs(b - bgB)
             if (diff > colorDiffThreshold) {
-                if (minX == -1) minX = x
-                maxX = x
-                hits++
+                if (currentStart == -1) currentStart = x
+                currentLen++
+            } else {
+                if (currentLen > bestLen) {
+                    bestLen = currentLen
+                    bestStart = currentStart
+                    bestEnd = x - step
+                }
+                currentStart = -1
+                currentLen = 0
             }
         }
+        if (currentLen > bestLen) {
+            bestLen = currentLen
+            bestStart = currentStart
+            bestEnd = endX - step
+        }
 
-        if (minX == -1 || maxX <= minX || hits < 8) return null
-        val width = maxX - minX
-        if (width < screenWidth * 0.18f || width > screenWidth * 0.72f) return null
-        return Pair(minX, maxX)
+        if (bestStart == -1 || bestEnd <= bestStart || bestLen < 12) return null
+        val width = bestEnd - bestStart
+        if (width < screenWidth * 0.20f || width > screenWidth * 0.68f) return null
+        return Pair(bestStart, bestEnd)
     }
 
     private fun analyzeFrame(image: android.media.Image) {
@@ -251,7 +281,7 @@ class BotForegroundService : Service() {
         val container = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(20, 14, 20, 14)
+            setPadding(18, 12, 18, 12)
             background = GradientDrawable().apply {
                 setColor(Color.parseColor("#CC1E1E2E"))
                 cornerRadius = 32f
@@ -260,10 +290,10 @@ class BotForegroundService : Service() {
 
         toggleBtn = Button(this).apply {
             text = "START"
-            textSize = 12f
+            textSize = 11f
             setTextColor(Color.WHITE)
             setBackgroundColor(Color.parseColor("#2E7D32"))
-            setPadding(18, 6, 18, 6)
+            setPadding(14, 4, 14, 4)
             setOnClickListener {
                 if (BotAccessibilityService.instance == null) {
                     Toast.makeText(
@@ -275,7 +305,6 @@ class BotForegroundService : Service() {
                 }
                 isBotActive = !isBotActive
                 if (isBotActive) {
-                    bestMaxDiff = 9999
                     text = "STOP"
                     setBackgroundColor(Color.parseColor("#C62828"))
                     statusLabel?.text = "چاودێری..."
@@ -287,25 +316,39 @@ class BotForegroundService : Service() {
             }
         }
 
+        val resetBtn = Button(this).apply {
+            text = "RST"
+            textSize = 11f
+            setTextColor(Color.WHITE)
+            setBackgroundColor(Color.parseColor("#1565C0"))
+            setPadding(12, 4, 12, 4)
+            setOnClickListener {
+                tapCount = 0
+                bestMaxDiff = 9999
+                statusLabel?.text = "T:0 m:-"
+            }
+        }
+
         statusLabel = TextView(this).apply {
             text = "ئامادە"
-            textSize = 12f
+            textSize = 11f
             setTextColor(Color.WHITE)
-            setPadding(16, 0, 16, 0)
+            setPadding(14, 0, 14, 0)
         }
 
         val closeBtn = Button(this).apply {
             text = "✕"
-            textSize = 12f
+            textSize = 11f
             setTextColor(Color.WHITE)
             setBackgroundColor(Color.parseColor("#424242"))
-            setPadding(14, 6, 14, 6)
+            setPadding(12, 4, 12, 4)
             setOnClickListener {
                 stopSelf()
             }
         }
 
         container.addView(toggleBtn)
+        container.addView(resetBtn)
         container.addView(statusLabel)
         container.addView(closeBtn)
 

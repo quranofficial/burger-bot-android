@@ -66,12 +66,12 @@ class BotForegroundService : Service() {
     private var captureThread: HandlerThread? = null
     private var captureHandler: Handler? = null
 
-    // ڕێکخستنەکانی ئەم قۆناغە (پەنیر/سۆس لەسەر ستاکی گۆشت و نان)
-    private val tapCooldownMs = 380L
-    private val movingScanYPercent = 0.525f
-    private val baseScanYPercent = 0.575f
-    private val edgeTolerancePx = 30
-    private val colorDiffThreshold = 115
+    // ڕێکخستنی گونجاوتر بۆ گۆشت و پەنیر لەسەر ستاکەکە
+    private val tapCooldownMs = 300L
+    private val movingScanYPercent = 0.545f
+    private val baseScanYPercent = 0.585f
+    private val edgeTolerancePx = 52
+    private val colorDiffThreshold = 90
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -165,12 +165,12 @@ class BotForegroundService : Service() {
         return Triple(Color.red(p), Color.green(p), Color.blue(p))
     }
 
-    private fun findEdges(bitmap: Bitmap, y: Int): Pair<Int, Int>? {
-        val startX = (screenWidth * 0.16f).toInt()
-        val endX = (screenWidth * 0.84f).toInt()
+    private fun findEdgesAtY(bitmap: Bitmap, y: Int): Pair<Int, Int>? {
+        val startX = (screenWidth * 0.14f).toInt()
+        val endX = (screenWidth * 0.86f).toInt()
         val step = 4
 
-        val bgOffsets = listOf(0.04f, 0.07f, 0.93f, 0.96f)
+        val bgOffsets = listOf(0.04f, 0.08f, 0.92f, 0.96f)
         var rSum = 0
         var gSum = 0
         var bSum = 0
@@ -212,10 +212,27 @@ class BotForegroundService : Service() {
             bestEnd = endX - step
         }
 
-        if (bestStart == -1 || bestEnd <= bestStart || bestLen < 10) return null
+        if (bestStart == -1 || bestEnd <= bestStart || bestLen < 6) return null
         val width = bestEnd - bestStart
-        if (width < screenWidth * 0.18f || width > screenWidth * 0.72f) return null
+        if (width < screenWidth * 0.14f || width > screenWidth * 0.78f) return null
         return Pair(bestStart, bestEnd)
+    }
+
+    private fun findEdgesBand(bitmap: Bitmap, centerY: Int): Pair<Int, Int>? {
+        val offsets = listOf(-18, -9, 0, 9, 18)
+        var leftSum = 0
+        var rightSum = 0
+        var hits = 0
+        for (dy in offsets) {
+            val edges = findEdgesAtY(bitmap, (centerY + dy).coerceIn(10, bitmap.height - 10))
+            if (edges != null) {
+                leftSum += edges.first
+                rightSum += edges.second
+                hits++
+            }
+        }
+        if (hits == 0) return null
+        return Pair(leftSum / hits, rightSum / hits)
     }
 
     private fun analyzeFrame(image: android.media.Image) {
@@ -235,13 +252,13 @@ class BotForegroundService : Service() {
         val movingY = (screenHeight * movingScanYPercent).toInt().coerceIn(10, screenHeight - 10)
         val baseY = (screenHeight * baseScanYPercent).toInt().coerceIn(10, screenHeight - 10)
 
-        val movingEdges = findEdges(bitmap, movingY)
-        val baseEdges = findEdges(bitmap, baseY)
+        val movingEdges = findEdgesBand(bitmap, movingY)
+        val baseEdges = findEdgesBand(bitmap, baseY)
 
         bitmap.recycle()
 
         if (movingEdges == null || baseEdges == null) {
-            mainHandler.post { statusLabel?.text = "T:$tapCount چاوەڕوان" }
+            mainHandler.post { statusLabel?.text = "T:$tapCount m:$bestMaxDiff noEdge" }
             return
         }
 

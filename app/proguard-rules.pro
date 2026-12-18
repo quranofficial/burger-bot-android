@@ -1,0 +1,2 @@
+-keep class com.example.burgerbot.BotAccessibilityService { *; }
+-keep class com.example.burgerbot.BotForegroundService { *; }

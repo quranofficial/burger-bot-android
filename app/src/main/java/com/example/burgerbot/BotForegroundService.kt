@@ -50,6 +50,7 @@ class BotForegroundService : Service() {
     private var windowManager: WindowManager? = null
     private var floatingView: View? = null
     private var statusLabel: TextView? = null
+    private var startYouBtn: Button? = null
     private var autoBtn: Button? = null
 
     private var screenWidth = 1080
@@ -57,29 +58,32 @@ class BotForegroundService : Service() {
     private var screenDensity = 420
 
     @Volatile
-    private var isBotActive = false
+    private var isWatchingYou = false
     @Volatile
-    private var calibrateRequested = false
+    private var isAutoPlaying = false
     @Volatile
-    private var isCalibrated = false
+    private var isLearned = false
 
-    private var lastFrameBitmap: Bitmap? = null
-    private var targetLeft = -1
-    private var targetRight = -1
-    private var targetCenterX = -1
-    private var targetCenterY = -1
-    private var stackHeightOffsetPx = 0
+    private var lastBitmap: Bitmap? = null
+    private var prevBitmap: Bitmap? = null
+
+    private var learnedLeft = -1
+    private var learnedRight = -1
+    private var learnedY = -1
+    private var learnedWidth = -1
+    private var stackStepPx = 0
 
     private var lastTapTime = 0L
-    private var tapCount = 0
+    private var lastAutoTapTime = 0L
+    private var autoTapCount = 0
 
     private val mainHandler = Handler(Looper.getMainLooper())
     private var captureThread: HandlerThread? = null
     private var captureHandler: Handler? = null
 
-    private val tapCooldownMs = 360L
-    private val alignTolerancePx = 22
-    private val colorDiffThreshold = 100
+    private val autoCooldownMs = 340L
+    private val colorDiffThreshold = 95
+    private val matchTolerancePx = 28
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -107,7 +111,7 @@ class BotForegroundService : Service() {
                 return START_NOT_STICKY
             }
             ACTION_START -> {
-                val notification = buildNotification("BurgerBot - CAL پاشان AUTO")
+                val notification = buildNotification("BurgerBot - Start You پاشان Auto")
                 startForeground(101, notification)
 
                 val resultCode = intent.getIntExtra(EXTRA_RESULT_CODE, Activity.RESULT_CANCELED)
@@ -214,7 +218,27 @@ class BotForegroundService : Service() {
         return Pair(bestStart, bestEnd)
     }
 
-    private fun calibrateFromBitmap(bitmap: Bitmap) {
+    private fun frameDiffScore(a: Bitmap, b: Bitmap): Int {
+        val yStart = (screenHeight * 0.45f).toInt()
+        val yEnd = (screenHeight * 0.68f).toInt()
+        val xStart = (screenWidth * 0.15f).toInt()
+        val xEnd = (screenWidth * 0.85f).toInt()
+        var diffSum = 0
+        var samples = 0
+        for (y in yStart until yEnd step 14) {
+            for (x in xStart until xEnd step 24) {
+                val pa = a.getPixel(x, y)
+                val pb = b.getPixel(x, y)
+                diffSum += abs(Color.red(pa) - Color.red(pb)) +
+                    abs(Color.green(pa) - Color.green(pb)) +
+                    abs(Color.blue(pa) - Color.blue(pb))
+                samples++
+            }
+        }
+        return if (samples == 0) 0 else diffSum / samples
+    }
+
+    private fun learnFromBitmap(bitmap: Bitmap) {
         val candidateYs = listOf(0.58f, 0.56f, 0.54f, 0.52f, 0.60f)
         for (pct in candidateYs) {
             val y = (screenHeight * pct).toInt().coerceIn(20, screenHeight - 20)
@@ -223,17 +247,19 @@ class BotForegroundService : Service() {
                 val (l, r) = span
                 val width = r - l
                 if (width in (screenWidth * 0.22f).toInt()..(screenWidth * 0.68f).toInt()) {
-                    targetLeft = l
-                    targetRight = r
-                    targetCenterX = (l + r) / 2
-                    targetCenterY = y
-                    stackHeightOffsetPx = 0
-                    isCalibrated = true
+                    learnedLeft = l
+                    learnedRight = r
+                    learnedY = y
+                    learnedWidth = width
+                    stackStepPx = 0
+                    isLearned = true
+                    isWatchingYou = false
                     mainHandler.post {
-                        statusLabel?.text = "CAL OK L:$l R:$r"
+                        startYouBtn?.text = "Start You"
+                        statusLabel?.text = "فێربوو! Auto بگرە"
                         Toast.makeText(
                             this@BotForegroundService,
-                            "پێوەری = تۆمار کرا",
+                            "لێدانی یەکەم تۆمار کرا. ئێستا Auto دابگرە",
                             Toast.LENGTH_SHORT
                         ).show()
                     }
@@ -241,7 +267,6 @@ class BotForegroundService : Service() {
                 }
             }
         }
-        mainHandler.post { statusLabel?.text = "CAL FAIL" }
     }
 
     private fun processFrame(image: android.media.Image) {
@@ -255,36 +280,48 @@ class BotForegroundService : Service() {
         val bitmap = Bitmap.createBitmap(bitmapWidth, screenHeight, Bitmap.Config.ARGB_8888)
         bitmap.copyPixelsFromBuffer(buffer)
 
-        if (calibrateRequested) {
-            calibrateRequested = false
-            calibrateFromBitmap(bitmap)
+        // دۆخی فێربوون لە لێدانی دەستیی یەکەمی بەکارهێنەر
+        if (isWatchingYou && !isLearned) {
+            val prev = prevBitmap
+            if (prev != null) {
+                val diff = frameDiffScore(prev, bitmap)
+                // گۆڕانکاری گەورەی کتوپڕ نیشانەی دابەزینی پارچەی یەکەمە بە دەستی تۆ
+                if (diff > 55) {
+                    learnFromBitmap(prev)
+                }
+            }
+            prevBitmap?.recycle()
+            prevBitmap = bitmap.copy(Bitmap.Config.ARGB_8888, false)
+            lastBitmap?.recycle()
+            lastBitmap = bitmap
+            return
         }
 
-        if (!isBotActive || !isCalibrated) {
-            lastFrameBitmap?.recycle()
-            lastFrameBitmap = bitmap
+        if (!isAutoPlaying || !isLearned) {
+            lastBitmap?.recycle()
+            lastBitmap = bitmap
             return
         }
 
         val now = System.currentTimeMillis()
-        if (now - lastTapTime < tapCooldownMs) {
+        if (now - lastAutoTapTime < autoCooldownMs) {
             bitmap.recycle()
             return
         }
 
-        // پشکنینی پارچە جوڵاوەکە لە کەمێک سەرتر لە ستاکی جێگیر
-        val movingY = (targetCenterY - 36 - stackHeightOffsetPx).coerceIn(20, screenHeight - 20)
-        val movingSpan = detectSpanAtY(bitmap, movingY)
+        // پشکنینی پارچە جوڵاوەکە لە کەمێک سەرتر لە ستاکەکە (بە کەمکردنەوەی پله‌ی بەرزبوونەوە بۆ ئەوەی لە دوای 2 دانە نەوەستێت)
+        val scanY = (learnedY - 30 - stackStepPx).coerceIn((screenHeight * 0.42f).toInt(), (screenHeight * 0.64f).toInt())
+        val span = detectSpanAtY(bitmap, scanY)
         bitmap.recycle()
 
-        if (movingSpan == null) {
-            mainHandler.post { statusLabel?.text = "T:$tapCount wait" }
+        if (span == null) {
+            mainHandler.post { statusLabel?.text = "A:$autoTapCount wait" }
             return
         }
 
-        val (mLeft, mRight) = movingSpan
-        val leftDiff = abs(mLeft - targetLeft)
-        val rightDiff = abs(mRight - targetRight)
+        val (mLeft, mRight) = span
+        val leftDiff = abs(mLeft - learnedLeft)
+        val rightDiff = abs(mRight - learnedRight)
 
         val service = BotAccessibilityService.instance
         if (service == null) {
@@ -292,18 +329,20 @@ class BotForegroundService : Service() {
             return
         }
 
-        if (leftDiff <= alignTolerancePx && rightDiff <= alignTolerancePx) {
+        if (leftDiff <= matchTolerancePx && rightDiff <= matchTolerancePx) {
+            lastAutoTapTime = now
             lastTapTime = now
-            tapCount++
-            stackHeightOffsetPx = (stackHeightOffsetPx + 14).coerceAtMost(140)
+            autoTapCount++
+            stackStepPx = (stackStepPx + 6).coerceAtMost(84)
+            val tapX = ((learnedLeft + learnedRight) / 2f)
             val tapY = screenHeight * 0.75f
             mainHandler.post {
-                service.tapAt(targetCenterX.toFloat(), tapY)
-                statusLabel?.text = "T:$tapCount OK L:$leftDiff R:$rightDiff"
+                service.tapAt(tapX, tapY)
+                statusLabel?.text = "A:$autoTapCount TAP"
             }
         } else {
             mainHandler.post {
-                statusLabel?.text = "T:$tapCount L:$leftDiff R:$rightDiff"
+                statusLabel?.text = "A:$autoTapCount L:$leftDiff R:$rightDiff"
             }
         }
     }
@@ -321,20 +360,26 @@ class BotForegroundService : Service() {
             }
         }
 
-        val calBtn = Button(this).apply {
-            text = "CAL"
+        startYouBtn = Button(this).apply {
+            text = "Start You"
             textSize = 11f
             setTextColor(Color.WHITE)
             setBackgroundColor(Color.parseColor("#1565C0"))
-            setPadding(12, 4, 12, 4)
+            setPadding(14, 4, 14, 4)
             setOnClickListener {
-                calibrateRequested = true
-                statusLabel?.text = "CAL..."
+                isAutoPlaying = false
+                autoBtn?.text = "Auto"
+                autoBtn?.setBackgroundColor(Color.parseColor("#2E7D32"))
+                isLearned = false
+                stackStepPx = 0
+                isWatchingYou = true
+                text = "Watching..."
+                statusLabel?.text = "١ دانە خۆت = بکە"
             }
         }
 
         autoBtn = Button(this).apply {
-            text = "AUTO"
+            text = "Auto"
             textSize = 11f
             setTextColor(Color.WHITE)
             setBackgroundColor(Color.parseColor("#2E7D32"))
@@ -348,47 +393,48 @@ class BotForegroundService : Service() {
                     ).show()
                     return@setOnClickListener
                 }
-                if (!isCalibrated) {
+                if (!isLearned) {
                     Toast.makeText(
                         this@BotForegroundService,
-                        "سەرەتا 1 دانە خۆت = بکە و CAL دابگرە!",
+                        "سەرەتا Start You و ١ دانە خۆت = بکە",
                         Toast.LENGTH_SHORT
                     ).show()
                     return@setOnClickListener
                 }
-                isBotActive = !isBotActive
-                if (isBotActive) {
-                    text = "STOP"
+                isAutoPlaying = !isAutoPlaying
+                if (isAutoPlaying) {
+                    autoTapCount = 0
+                    text = "Stop"
                     setBackgroundColor(Color.parseColor("#C62828"))
-                    statusLabel?.text = "AUTO ON"
+                    statusLabel?.text = "Auto ON"
                 } else {
-                    text = "AUTO"
+                    text = "Auto"
                     setBackgroundColor(Color.parseColor("#2E7D32"))
-                    statusLabel?.text = "STOPPED"
+                    statusLabel?.text = "Paused"
                 }
             }
         }
 
-        statusLabel = TextView(this).apply {
-            text = "1) = & CAL"
-            textSize = 11f
-            setTextColor(Color.WHITE)
-            setPadding(12, 0, 12, 0)
-        }
-
         val closeBtn = Button(this).apply {
-            text = "✕"
+            text = "Close"
             textSize = 11f
             setTextColor(Color.WHITE)
             setBackgroundColor(Color.parseColor("#424242"))
-            setPadding(12, 4, 12, 4)
+            setPadding(14, 4, 14, 4)
             setOnClickListener { stopSelf() }
         }
 
-        container.addView(calBtn)
+        statusLabel = TextView(this).apply {
+            text = "ئامادە"
+            textSize = 11f
+            setTextColor(Color.WHITE)
+            setPadding(12, 0, 8, 0)
+        }
+
+        container.addView(startYouBtn)
         container.addView(autoBtn)
-        container.addView(statusLabel)
         container.addView(closeBtn)
+        container.addView(statusLabel)
 
         val layoutType = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
@@ -462,10 +508,13 @@ class BotForegroundService : Service() {
     }
 
     override fun onDestroy() {
-        isBotActive = false
+        isAutoPlaying = false
+        isWatchingYou = false
         isRunning = false
-        lastFrameBitmap?.recycle()
-        lastFrameBitmap = null
+        prevBitmap?.recycle()
+        prevBitmap = null
+        lastBitmap?.recycle()
+        lastBitmap = null
         virtualDisplay?.release()
         imageReader?.close()
         mediaProjection?.stop()

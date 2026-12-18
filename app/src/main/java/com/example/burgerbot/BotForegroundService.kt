@@ -59,18 +59,18 @@ class BotForegroundService : Service() {
     @Volatile
     private var isBotActive = false
     private var lastTapTime = 0L
+    private var tapCount = 0
+    private var bestMaxDiff = 9999
 
     private val mainHandler = Handler(Looper.getMainLooper())
     private var captureThread: HandlerThread? = null
     private var captureHandler: Handler? = null
 
-    // ڕێکخستنە تایبەتەکانی ئەم یارییە (بەپێی سێ وێنەکە)
-    private val tapCooldownMs = 420L
-    private val movingScanYPercent = 0.545f   // پارچەی سەرەوە (جوڵاو)
-    private val baseScanYPercent = 0.585f     // پارچەی خوارەوە (جێگیر)
-    private val edgeTolerancePx = 18          // جیاوازی ڕێگەپێدراوی لێواری چەپ و ڕاست
+    private val tapCooldownMs = 250L
+    private val movingScanYPercent = 0.545f
+    private val baseScanYPercent = 0.585f
+    private val edgeTolerancePx = 26
     private val colorDiffThreshold = 110
-    private val tapDelayMs = 15L              // کەمترین دواکەوتن بۆ گەیشتنی gesture
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -162,7 +162,6 @@ class BotForegroundService : Service() {
         val endX = (screenWidth * 0.86f).toInt()
         val step = 4
 
-        // باکگراوندی هەمان هێڵ بە تێکڕای دوو لێواری دوور وەردەگیرێت
         val bgLeft = bitmap.getPixel((screenWidth * 0.05f).toInt(), y)
         val bgRight = bitmap.getPixel((screenWidth * 0.95f).toInt(), y)
         val bgR = (Color.red(bgLeft) + Color.red(bgRight)) / 2
@@ -212,7 +211,7 @@ class BotForegroundService : Service() {
         bitmap.recycle()
 
         if (movingEdges == null || baseEdges == null) {
-            mainHandler.post { statusLabel?.text = "چاوەڕوانی پارچە" }
+            mainHandler.post { statusLabel?.text = "T:$tapCount چاوەڕوان" }
             return
         }
 
@@ -222,20 +221,26 @@ class BotForegroundService : Service() {
         val leftDiff = abs(mLeft - bLeft)
         val rightDiff = abs(mRight - bRight)
         val maxDiff = maxOf(leftDiff, rightDiff)
+        if (maxDiff < bestMaxDiff) bestMaxDiff = maxDiff
+
+        val service = BotAccessibilityService.instance
+        if (service == null) {
+            mainHandler.post { statusLabel?.text = "Acc=OFF" }
+            return
+        }
 
         if (leftDiff <= edgeTolerancePx && rightDiff <= edgeTolerancePx) {
             lastTapTime = now
+            tapCount++
             val tapX = ((bLeft + bRight) / 2f)
             val tapY = screenHeight * 0.75f
-            captureHandler.postDelayed({
-                BotAccessibilityService.instance?.tapAt(tapX, tapY)
-            }, tapDelayMs)
             mainHandler.post {
-                statusLabel?.text = "TAP (= L:${leftDiff} R:${rightDiff})"
+                service.tapAt(tapX, tapY)
+                statusLabel?.text = "T:$tapCount L:$leftDiff R:$rightDiff"
             }
         } else {
             mainHandler.post {
-                statusLabel?.text = "L:${leftDiff} R:${rightDiff}"
+                statusLabel?.text = "T:$tapCount m:$bestMaxDiff L:$leftDiff R:$rightDiff"
             }
         }
     }
@@ -270,6 +275,7 @@ class BotForegroundService : Service() {
                 }
                 isBotActive = !isBotActive
                 if (isBotActive) {
+                    bestMaxDiff = 9999
                     text = "STOP"
                     setBackgroundColor(Color.parseColor("#C62828"))
                     statusLabel?.text = "چاودێری..."

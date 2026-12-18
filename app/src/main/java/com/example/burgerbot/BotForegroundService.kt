@@ -50,7 +50,7 @@ class BotForegroundService : Service() {
     private var windowManager: WindowManager? = null
     private var floatingView: View? = null
     private var statusLabel: TextView? = null
-    private var toggleBtn: Button? = null
+    private var autoBtn: Button? = null
 
     private var screenWidth = 1080
     private var screenHeight = 2400
@@ -58,20 +58,28 @@ class BotForegroundService : Service() {
 
     @Volatile
     private var isBotActive = false
+    @Volatile
+    private var calibrateRequested = false
+    @Volatile
+    private var isCalibrated = false
+
+    private var lastFrameBitmap: Bitmap? = null
+    private var targetLeft = -1
+    private var targetRight = -1
+    private var targetCenterX = -1
+    private var targetCenterY = -1
+    private var stackHeightOffsetPx = 0
+
     private var lastTapTime = 0L
     private var tapCount = 0
-    private var bestMaxDiff = 9999
 
     private val mainHandler = Handler(Looper.getMainLooper())
     private var captureThread: HandlerThread? = null
     private var captureHandler: Handler? = null
 
-    // ڕێکخستنی گونجاوتر بۆ گۆشت و پەنیر لەسەر ستاکەکە
-    private val tapCooldownMs = 300L
-    private val movingScanYPercent = 0.545f
-    private val baseScanYPercent = 0.585f
-    private val edgeTolerancePx = 52
-    private val colorDiffThreshold = 90
+    private val tapCooldownMs = 360L
+    private val alignTolerancePx = 22
+    private val colorDiffThreshold = 100
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -99,7 +107,7 @@ class BotForegroundService : Service() {
                 return START_NOT_STICKY
             }
             ACTION_START -> {
-                val notification = buildNotification("BurgerBot چالاکە - چاوەڕوانی =")
+                val notification = buildNotification("BurgerBot - CAL پاشان AUTO")
                 startForeground(101, notification)
 
                 val resultCode = intent.getIntExtra(EXTRA_RESULT_CODE, Activity.RESULT_CANCELED)
@@ -149,9 +157,7 @@ class BotForegroundService : Service() {
         imageReader?.setOnImageAvailableListener({ reader ->
             val image = reader.acquireLatestImage() ?: return@setOnImageAvailableListener
             try {
-                if (isBotActive) {
-                    analyzeFrame(image)
-                }
+                processFrame(image)
             } finally {
                 image.close()
             }
@@ -165,80 +171,80 @@ class BotForegroundService : Service() {
         return Triple(Color.red(p), Color.green(p), Color.blue(p))
     }
 
-    private fun findEdgesAtY(bitmap: Bitmap, y: Int): Pair<Int, Int>? {
-        val startX = (screenWidth * 0.14f).toInt()
-        val endX = (screenWidth * 0.86f).toInt()
+    private fun detectSpanAtY(bitmap: Bitmap, y: Int): Pair<Int, Int>? {
+        val startX = (screenWidth * 0.16f).toInt()
+        val endX = (screenWidth * 0.84f).toInt()
         val step = 4
 
         val bgOffsets = listOf(0.04f, 0.08f, 0.92f, 0.96f)
-        var rSum = 0
-        var gSum = 0
-        var bSum = 0
+        var rSum = 0; var gSum = 0; var bSum = 0
         for (pct in bgOffsets) {
             val (r, g, b) = avgColor(bitmap, (screenWidth * pct).toInt(), y)
-            rSum += r
-            gSum += g
-            bSum += b
+            rSum += r; gSum += g; bSum += b
         }
         val bgR = rSum / bgOffsets.size
         val bgG = gSum / bgOffsets.size
         val bgB = bSum / bgOffsets.size
 
-        var currentStart = -1
-        var currentLen = 0
-        var bestStart = -1
-        var bestEnd = -1
-        var bestLen = 0
+        var curStart = -1; var curLen = 0
+        var bestStart = -1; var bestEnd = -1; var bestLen = 0
 
         for (x in startX until endX step step) {
             val (r, g, b) = avgColor(bitmap, x, y)
             val diff = abs(r - bgR) + abs(g - bgG) + abs(b - bgB)
             if (diff > colorDiffThreshold) {
-                if (currentStart == -1) currentStart = x
-                currentLen++
+                if (curStart == -1) curStart = x
+                curLen++
             } else {
-                if (currentLen > bestLen) {
-                    bestLen = currentLen
-                    bestStart = currentStart
+                if (curLen > bestLen) {
+                    bestLen = curLen
+                    bestStart = curStart
                     bestEnd = x - step
                 }
-                currentStart = -1
-                currentLen = 0
+                curStart = -1; curLen = 0
             }
         }
-        if (currentLen > bestLen) {
-            bestLen = currentLen
-            bestStart = currentStart
+        if (curLen > bestLen) {
+            bestLen = curLen
+            bestStart = curStart
             bestEnd = endX - step
         }
 
         if (bestStart == -1 || bestEnd <= bestStart || bestLen < 6) return null
-        val width = bestEnd - bestStart
-        if (width < screenWidth * 0.14f || width > screenWidth * 0.78f) return null
         return Pair(bestStart, bestEnd)
     }
 
-    private fun findEdgesBand(bitmap: Bitmap, centerY: Int): Pair<Int, Int>? {
-        val offsets = listOf(-18, -9, 0, 9, 18)
-        var leftSum = 0
-        var rightSum = 0
-        var hits = 0
-        for (dy in offsets) {
-            val edges = findEdgesAtY(bitmap, (centerY + dy).coerceIn(10, bitmap.height - 10))
-            if (edges != null) {
-                leftSum += edges.first
-                rightSum += edges.second
-                hits++
+    private fun calibrateFromBitmap(bitmap: Bitmap) {
+        val candidateYs = listOf(0.58f, 0.56f, 0.54f, 0.52f, 0.60f)
+        for (pct in candidateYs) {
+            val y = (screenHeight * pct).toInt().coerceIn(20, screenHeight - 20)
+            val span = detectSpanAtY(bitmap, y)
+            if (span != null) {
+                val (l, r) = span
+                val width = r - l
+                if (width in (screenWidth * 0.22f).toInt()..(screenWidth * 0.68f).toInt()) {
+                    targetLeft = l
+                    targetRight = r
+                    targetCenterX = (l + r) / 2
+                    targetCenterY = y
+                    stackHeightOffsetPx = 0
+                    isCalibrated = true
+                    mainHandler.post {
+                        statusLabel?.text = "CAL OK L:$l R:$r"
+                        Toast.makeText(
+                            this@BotForegroundService,
+                            "پێوەری = تۆمار کرا",
+                            Toast.LENGTH_SHORT
+                        ).show()
+                    }
+                    return
+                }
             }
         }
-        if (hits == 0) return null
-        return Pair(leftSum / hits, rightSum / hits)
+        mainHandler.post { statusLabel?.text = "CAL FAIL" }
     }
 
-    private fun analyzeFrame(image: android.media.Image) {
-        val now = System.currentTimeMillis()
-        if (now - lastTapTime < tapCooldownMs) return
-
+    private fun processFrame(image: android.media.Image) {
         val plane = image.planes[0]
         val buffer = plane.buffer
         val pixelStride = plane.pixelStride
@@ -249,26 +255,36 @@ class BotForegroundService : Service() {
         val bitmap = Bitmap.createBitmap(bitmapWidth, screenHeight, Bitmap.Config.ARGB_8888)
         bitmap.copyPixelsFromBuffer(buffer)
 
-        val movingY = (screenHeight * movingScanYPercent).toInt().coerceIn(10, screenHeight - 10)
-        val baseY = (screenHeight * baseScanYPercent).toInt().coerceIn(10, screenHeight - 10)
+        if (calibrateRequested) {
+            calibrateRequested = false
+            calibrateFromBitmap(bitmap)
+        }
 
-        val movingEdges = findEdgesBand(bitmap, movingY)
-        val baseEdges = findEdgesBand(bitmap, baseY)
-
-        bitmap.recycle()
-
-        if (movingEdges == null || baseEdges == null) {
-            mainHandler.post { statusLabel?.text = "T:$tapCount m:$bestMaxDiff noEdge" }
+        if (!isBotActive || !isCalibrated) {
+            lastFrameBitmap?.recycle()
+            lastFrameBitmap = bitmap
             return
         }
 
-        val (mLeft, mRight) = movingEdges
-        val (bLeft, bRight) = baseEdges
+        val now = System.currentTimeMillis()
+        if (now - lastTapTime < tapCooldownMs) {
+            bitmap.recycle()
+            return
+        }
 
-        val leftDiff = abs(mLeft - bLeft)
-        val rightDiff = abs(mRight - bRight)
-        val maxDiff = maxOf(leftDiff, rightDiff)
-        if (maxDiff < bestMaxDiff) bestMaxDiff = maxDiff
+        // پشکنینی پارچە جوڵاوەکە لە کەمێک سەرتر لە ستاکی جێگیر
+        val movingY = (targetCenterY - 36 - stackHeightOffsetPx).coerceIn(20, screenHeight - 20)
+        val movingSpan = detectSpanAtY(bitmap, movingY)
+        bitmap.recycle()
+
+        if (movingSpan == null) {
+            mainHandler.post { statusLabel?.text = "T:$tapCount wait" }
+            return
+        }
+
+        val (mLeft, mRight) = movingSpan
+        val leftDiff = abs(mLeft - targetLeft)
+        val rightDiff = abs(mRight - targetRight)
 
         val service = BotAccessibilityService.instance
         if (service == null) {
@@ -276,18 +292,18 @@ class BotForegroundService : Service() {
             return
         }
 
-        if (leftDiff <= edgeTolerancePx && rightDiff <= edgeTolerancePx) {
+        if (leftDiff <= alignTolerancePx && rightDiff <= alignTolerancePx) {
             lastTapTime = now
             tapCount++
-            val tapX = ((bLeft + bRight) / 2f)
+            stackHeightOffsetPx = (stackHeightOffsetPx + 14).coerceAtMost(140)
             val tapY = screenHeight * 0.75f
             mainHandler.post {
-                service.tapAt(tapX, tapY)
-                statusLabel?.text = "T:$tapCount L:$leftDiff R:$rightDiff"
+                service.tapAt(targetCenterX.toFloat(), tapY)
+                statusLabel?.text = "T:$tapCount OK L:$leftDiff R:$rightDiff"
             }
         } else {
             mainHandler.post {
-                statusLabel?.text = "T:$tapCount m:$bestMaxDiff L:$leftDiff R:$rightDiff"
+                statusLabel?.text = "T:$tapCount L:$leftDiff R:$rightDiff"
             }
         }
     }
@@ -298,15 +314,27 @@ class BotForegroundService : Service() {
         val container = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(18, 12, 18, 12)
+            setPadding(16, 10, 16, 10)
             background = GradientDrawable().apply {
                 setColor(Color.parseColor("#CC1E1E2E"))
                 cornerRadius = 32f
             }
         }
 
-        toggleBtn = Button(this).apply {
-            text = "START"
+        val calBtn = Button(this).apply {
+            text = "CAL"
+            textSize = 11f
+            setTextColor(Color.WHITE)
+            setBackgroundColor(Color.parseColor("#1565C0"))
+            setPadding(12, 4, 12, 4)
+            setOnClickListener {
+                calibrateRequested = true
+                statusLabel?.text = "CAL..."
+            }
+        }
+
+        autoBtn = Button(this).apply {
+            text = "AUTO"
             textSize = 11f
             setTextColor(Color.WHITE)
             setBackgroundColor(Color.parseColor("#2E7D32"))
@@ -315,7 +343,15 @@ class BotForegroundService : Service() {
                 if (BotAccessibilityService.instance == null) {
                     Toast.makeText(
                         this@BotForegroundService,
-                        "تکایە سەرەتا Accessibility چالاک بکە!",
+                        "سەرەتا Accessibility چالاک بکە!",
+                        Toast.LENGTH_SHORT
+                    ).show()
+                    return@setOnClickListener
+                }
+                if (!isCalibrated) {
+                    Toast.makeText(
+                        this@BotForegroundService,
+                        "سەرەتا 1 دانە خۆت = بکە و CAL دابگرە!",
                         Toast.LENGTH_SHORT
                     ).show()
                     return@setOnClickListener
@@ -324,33 +360,20 @@ class BotForegroundService : Service() {
                 if (isBotActive) {
                     text = "STOP"
                     setBackgroundColor(Color.parseColor("#C62828"))
-                    statusLabel?.text = "چاودێری..."
+                    statusLabel?.text = "AUTO ON"
                 } else {
-                    text = "START"
+                    text = "AUTO"
                     setBackgroundColor(Color.parseColor("#2E7D32"))
-                    statusLabel?.text = "وەستاوە"
+                    statusLabel?.text = "STOPPED"
                 }
             }
         }
 
-        val resetBtn = Button(this).apply {
-            text = "RST"
-            textSize = 11f
-            setTextColor(Color.WHITE)
-            setBackgroundColor(Color.parseColor("#1565C0"))
-            setPadding(12, 4, 12, 4)
-            setOnClickListener {
-                tapCount = 0
-                bestMaxDiff = 9999
-                statusLabel?.text = "T:0 m:-"
-            }
-        }
-
         statusLabel = TextView(this).apply {
-            text = "ئامادە"
+            text = "1) = & CAL"
             textSize = 11f
             setTextColor(Color.WHITE)
-            setPadding(14, 0, 14, 0)
+            setPadding(12, 0, 12, 0)
         }
 
         val closeBtn = Button(this).apply {
@@ -359,13 +382,11 @@ class BotForegroundService : Service() {
             setTextColor(Color.WHITE)
             setBackgroundColor(Color.parseColor("#424242"))
             setPadding(12, 4, 12, 4)
-            setOnClickListener {
-                stopSelf()
-            }
+            setOnClickListener { stopSelf() }
         }
 
-        container.addView(toggleBtn)
-        container.addView(resetBtn)
+        container.addView(calBtn)
+        container.addView(autoBtn)
         container.addView(statusLabel)
         container.addView(closeBtn)
 
@@ -389,18 +410,14 @@ class BotForegroundService : Service() {
         }
 
         container.setOnTouchListener(object : View.OnTouchListener {
-            private var initialX = 0
-            private var initialY = 0
-            private var initialTouchX = 0f
-            private var initialTouchY = 0f
+            private var initialX = 0; private var initialY = 0
+            private var initialTouchX = 0f; private var initialTouchY = 0f
 
             override fun onTouch(v: View?, event: MotionEvent): Boolean {
                 when (event.action) {
                     MotionEvent.ACTION_DOWN -> {
-                        initialX = params.x
-                        initialY = params.y
-                        initialTouchX = event.rawX
-                        initialTouchY = event.rawY
+                        initialX = params.x; initialY = params.y
+                        initialTouchX = event.rawX; initialTouchY = event.rawY
                         return true
                     }
                     MotionEvent.ACTION_MOVE -> {
@@ -447,6 +464,8 @@ class BotForegroundService : Service() {
     override fun onDestroy() {
         isBotActive = false
         isRunning = false
+        lastFrameBitmap?.recycle()
+        lastFrameBitmap = null
         virtualDisplay?.release()
         imageReader?.close()
         mediaProjection?.stop()

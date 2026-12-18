@@ -44,6 +44,11 @@ class BotForegroundService : Service() {
         var isRunning = false
     }
 
+    private data class Span(val left: Int, val right: Int, val y: Int) {
+        val width: Int get() = right - left
+        val centerX: Int get() = (left + right) / 2
+    }
+
     private var mediaProjection: MediaProjection? = null
     private var virtualDisplay: VirtualDisplay? = null
     private var imageReader: ImageReader? = null
@@ -64,26 +69,28 @@ class BotForegroundService : Service() {
     @Volatile
     private var isLearned = false
 
-    private var lastBitmap: Bitmap? = null
-    private var prevBitmap: Bitmap? = null
+    private var prevWatchBitmap: Bitmap? = null
+    private var watchArmedAtMs = 0L
+    private var pendingLearnBitmap: Bitmap? = null
+    private var pendingLearnAtMs = 0L
 
-    private var learnedLeft = -1
-    private var learnedRight = -1
-    private var learnedY = -1
-    private var learnedWidth = -1
-    private var stackStepPx = 0
+    private var learnedSpan: Span? = null
+    private var currentStackY: Int = -1
+    private var avgLayerHeightPx: Int = 28
 
-    private var lastTapTime = 0L
     private var lastAutoTapTime = 0L
     private var autoTapCount = 0
+    private var lastPrevCenterDiff = 9999
+    private var consecutiveHits = 0
 
     private val mainHandler = Handler(Looper.getMainLooper())
     private var captureThread: HandlerThread? = null
     private var captureHandler: Handler? = null
 
-    private val autoCooldownMs = 340L
-    private val colorDiffThreshold = 95
-    private val matchTolerancePx = 28
+    private val autoCooldownMs = 260L
+    private val colorDiffThreshold = 98
+    private val centerTolerancePx = 14
+    private val edgeTolerancePx = 24
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -175,15 +182,16 @@ class BotForegroundService : Service() {
         return Triple(Color.red(p), Color.green(p), Color.blue(p))
     }
 
-    private fun detectSpanAtY(bitmap: Bitmap, y: Int): Pair<Int, Int>? {
-        val startX = (screenWidth * 0.16f).toInt()
-        val endX = (screenWidth * 0.84f).toInt()
-        val step = 4
+    private fun detectSpanAtY(bitmap: Bitmap, y: Int): Span? {
+        val safeY = y.coerceIn(12, bitmap.height - 12)
+        val startX = (screenWidth * 0.14f).toInt()
+        val endX = (screenWidth * 0.86f).toInt()
+        val step = 3
 
         val bgOffsets = listOf(0.04f, 0.08f, 0.92f, 0.96f)
         var rSum = 0; var gSum = 0; var bSum = 0
         for (pct in bgOffsets) {
-            val (r, g, b) = avgColor(bitmap, (screenWidth * pct).toInt(), y)
+            val (r, g, b) = avgColor(bitmap, (screenWidth * pct).toInt(), safeY)
             rSum += r; gSum += g; bSum += b
         }
         val bgR = rSum / bgOffsets.size
@@ -194,7 +202,7 @@ class BotForegroundService : Service() {
         var bestStart = -1; var bestEnd = -1; var bestLen = 0
 
         for (x in startX until endX step step) {
-            val (r, g, b) = avgColor(bitmap, x, y)
+            val (r, g, b) = avgColor(bitmap, x, safeY)
             val diff = abs(r - bgR) + abs(g - bgG) + abs(b - bgB)
             if (diff > colorDiffThreshold) {
                 if (curStart == -1) curStart = x
@@ -214,18 +222,49 @@ class BotForegroundService : Service() {
             bestEnd = endX - step
         }
 
-        if (bestStart == -1 || bestEnd <= bestStart || bestLen < 6) return null
-        return Pair(bestStart, bestEnd)
+        if (bestStart == -1 || bestEnd <= bestStart || bestLen < 8) return null
+        val span = Span(bestStart, bestEnd, safeY)
+        val minW = (screenWidth * 0.18f).toInt()
+        val maxW = (screenWidth * 0.72f).toInt()
+        if (span.width !in minW..maxW) return null
+        return span
+    }
+
+    private fun findStackTopSpan(bitmap: Bitmap, anchorY: Int): Span? {
+        val startY = (anchorY + 20).coerceIn((screenHeight * 0.45f).toInt(), (screenHeight * 0.65f).toInt())
+        val endY = (anchorY - 140).coerceIn((screenHeight * 0.28f).toInt(), startY)
+        var topSpan: Span? = null
+        var y = startY
+        while (y >= endY) {
+            val span = detectSpanAtY(bitmap, y)
+            if (span != null) {
+                topSpan = span
+            } else if (topSpan != null) {
+                break
+            }
+            y -= 4
+        }
+        return topSpan
+    }
+
+    private fun findMovingSpanAbove(bitmap: Bitmap, stackTopY: Int): Span? {
+        val offsets = listOf(-32, -24, -42, -18, -54)
+        for (dy in offsets) {
+            val y = (stackTopY + dy).coerceIn((screenHeight * 0.25f).toInt(), (screenHeight * 0.60f).toInt())
+            val span = detectSpanAtY(bitmap, y)
+            if (span != null) return span
+        }
+        return null
     }
 
     private fun frameDiffScore(a: Bitmap, b: Bitmap): Int {
-        val yStart = (screenHeight * 0.45f).toInt()
-        val yEnd = (screenHeight * 0.68f).toInt()
-        val xStart = (screenWidth * 0.15f).toInt()
-        val xEnd = (screenWidth * 0.85f).toInt()
+        val yStart = (screenHeight * 0.44f).toInt()
+        val yEnd = (screenHeight * 0.66f).toInt()
+        val xStart = (screenWidth * 0.18f).toInt()
+        val xEnd = (screenWidth * 0.82f).toInt()
         var diffSum = 0
         var samples = 0
-        for (y in yStart until yEnd step 14) {
+        for (y in yStart until yEnd step 16) {
             for (x in xStart until xEnd step 24) {
                 val pa = a.getPixel(x, y)
                 val pb = b.getPixel(x, y)
@@ -238,112 +277,138 @@ class BotForegroundService : Service() {
         return if (samples == 0) 0 else diffSum / samples
     }
 
-    private fun learnFromBitmap(bitmap: Bitmap) {
-        val candidateYs = listOf(0.58f, 0.56f, 0.54f, 0.52f, 0.60f)
-        for (pct in candidateYs) {
-            val y = (screenHeight * pct).toInt().coerceIn(20, screenHeight - 20)
-            val span = detectSpanAtY(bitmap, y)
-            if (span != null) {
-                val (l, r) = span
-                val width = r - l
-                if (width in (screenWidth * 0.22f).toInt()..(screenWidth * 0.68f).toInt()) {
-                    learnedLeft = l
-                    learnedRight = r
-                    learnedY = y
-                    learnedWidth = width
-                    stackStepPx = 0
-                    isLearned = true
-                    isWatchingYou = false
-                    mainHandler.post {
-                        startYouBtn?.text = "Start You"
-                        statusLabel?.text = "فێربوو! Auto بگرە"
-                        Toast.makeText(
-                            this@BotForegroundService,
-                            "لێدانی یەکەم تۆمار کرا. ئێستا Auto دابگرە",
-                            Toast.LENGTH_SHORT
-                        ).show()
-                    }
-                    return
-                }
-            }
-        }
-    }
-
-    private fun processFrame(image: android.media.Image) {
+    private fun imageToBitmap(image: android.media.Image): Bitmap {
         val plane = image.planes[0]
         val buffer = plane.buffer
         val pixelStride = plane.pixelStride
         val rowStride = plane.rowStride
         val rowPadding = rowStride - pixelStride * screenWidth
         val bitmapWidth = screenWidth + rowPadding / pixelStride
+        val raw = Bitmap.createBitmap(bitmapWidth, screenHeight, Bitmap.Config.ARGB_8888)
+        raw.copyPixelsFromBuffer(buffer)
+        if (bitmapWidth == screenWidth) return raw
+        val cropped = Bitmap.createBitmap(raw, 0, 0, screenWidth, screenHeight)
+        raw.recycle()
+        return cropped
+    }
 
-        val bitmap = Bitmap.createBitmap(bitmapWidth, screenHeight, Bitmap.Config.ARGB_8888)
-        bitmap.copyPixelsFromBuffer(buffer)
+    private fun processFrame(image: android.media.Image) {
+        val bitmap = imageToBitmap(image)
+        try {
+            val now = System.currentTimeMillis()
 
-        // دۆخی فێربوون لە لێدانی دەستیی یەکەمی بەکارهێنەر
-        if (isWatchingYou && !isLearned) {
-            val prev = prevBitmap
-            if (prev != null) {
-                val diff = frameDiffScore(prev, bitmap)
-                // گۆڕانکاری گەورەی کتوپڕ نیشانەی دابەزینی پارچەی یەکەمە بە دەستی تۆ
-                if (diff > 55) {
-                    learnFromBitmap(prev)
+            if (isWatchingYou && !isLearned) {
+                if (now - watchArmedAtMs < 650L) {
+                    prevWatchBitmap?.recycle()
+                    prevWatchBitmap = bitmap.copy(Bitmap.Config.ARGB_8888, false)
+                    return
+                }
+
+                val prev = prevWatchBitmap
+                if (prev != null) {
+                    val diff = frameDiffScore(prev, bitmap)
+                    if (diff > 72 && pendingLearnBitmap == null) {
+                        pendingLearnBitmap = bitmap.copy(Bitmap.Config.ARGB_8888, false)
+                        pendingLearnAtMs = now
+                    }
+                }
+
+                val pending = pendingLearnBitmap
+                if (pending != null && now - pendingLearnAtMs >= 220L) {
+                    val anchorY = (screenHeight * 0.58f).toInt()
+                    val stackSpan = findStackTopSpan(pending, anchorY)
+                    pending.recycle()
+                    pendingLearnBitmap = null
+
+                    if (stackSpan != null) {
+                        learnedSpan = stackSpan
+                        currentStackY = stackSpan.y
+                        isLearned = true
+                        isWatchingYou = false
+                        consecutiveHits = 0
+                        lastPrevCenterDiff = 9999
+                        prevWatchBitmap?.recycle()
+                        prevWatchBitmap = null
+                        mainHandler.post {
+                            startYouBtn?.text = "Start You"
+                            statusLabel?.text = "فێربوو! Auto بگرە"
+                            Toast.makeText(
+                                this@BotForegroundService,
+                                "لێدانی یەکەم تۆمار کرا، Auto دابگرە",
+                                Toast.LENGTH_SHORT
+                            ).show()
+                        }
+                        return
+                    }
+                }
+
+                prevWatchBitmap?.recycle()
+                prevWatchBitmap = bitmap.copy(Bitmap.Config.ARGB_8888, false)
+                return
+            }
+
+            if (!isAutoPlaying || !isLearned) return
+            if (now - lastAutoTapTime < autoCooldownMs) return
+
+            val service = BotAccessibilityService.instance
+            if (service == null) {
+                mainHandler.post { statusLabel?.text = "Acc=OFF" }
+                return
+            }
+
+            val anchorY = if (currentStackY > 0) currentStackY else (screenHeight * 0.58f).toInt()
+            val detectedStack = findStackTopSpan(bitmap, anchorY)
+            val stackSpan = if (detectedStack != null && detectedStack.y in (anchorY - 56)..(anchorY + 12)) {
+                if (detectedStack.y < currentStackY) {
+                    val deltaH = (currentStackY - detectedStack.y).coerceIn(12, 52)
+                    avgLayerHeightPx = (avgLayerHeightPx * 2 + deltaH) / 3
+                }
+                currentStackY = detectedStack.y
+                learnedSpan = detectedStack
+                detectedStack
+            } else {
+                learnedSpan ?: return
+            }
+
+            val movingSpan = findMovingSpanAbove(bitmap, stackSpan.y)
+            if (movingSpan == null) {
+                consecutiveHits = 0
+                mainHandler.post { statusLabel?.text = "A:$autoTapCount wait" }
+                return
+            }
+
+            val centerDiff = abs(movingSpan.centerX - stackSpan.centerX)
+            val leftDiff = abs(movingSpan.left - stackSpan.left)
+            val rightDiff = abs(movingSpan.right - stackSpan.right)
+
+            val isAligned = centerDiff <= centerTolerancePx &&
+                leftDiff <= edgeTolerancePx &&
+                rightDiff <= edgeTolerancePx
+
+            val approachingZero = centerDiff <= lastPrevCenterDiff || centerDiff <= 6
+            lastPrevCenterDiff = centerDiff
+
+            if (isAligned && approachingZero) {
+                consecutiveHits++
+                if (consecutiveHits >= 1) {
+                    consecutiveHits = 0
+                    lastAutoTapTime = now
+                    autoTapCount++
+                    val tapX = stackSpan.centerX.toFloat()
+                    val tapY = screenHeight * 0.78f
+                    mainHandler.post {
+                        service.tapAt(tapX, tapY)
+                        statusLabel?.text = "A:$autoTapCount L:$leftDiff R:$rightDiff"
+                    }
+                }
+            } else {
+                consecutiveHits = 0
+                mainHandler.post {
+                    statusLabel?.text = "A:$autoTapCount c:$centerDiff"
                 }
             }
-            prevBitmap?.recycle()
-            prevBitmap = bitmap.copy(Bitmap.Config.ARGB_8888, false)
-            lastBitmap?.recycle()
-            lastBitmap = bitmap
-            return
-        }
-
-        if (!isAutoPlaying || !isLearned) {
-            lastBitmap?.recycle()
-            lastBitmap = bitmap
-            return
-        }
-
-        val now = System.currentTimeMillis()
-        if (now - lastAutoTapTime < autoCooldownMs) {
+        } finally {
             bitmap.recycle()
-            return
-        }
-
-        // پشکنینی پارچە جوڵاوەکە لە کەمێک سەرتر لە ستاکەکە (بە کەمکردنەوەی پله‌ی بەرزبوونەوە بۆ ئەوەی لە دوای 2 دانە نەوەستێت)
-        val scanY = (learnedY - 30 - stackStepPx).coerceIn((screenHeight * 0.42f).toInt(), (screenHeight * 0.64f).toInt())
-        val span = detectSpanAtY(bitmap, scanY)
-        bitmap.recycle()
-
-        if (span == null) {
-            mainHandler.post { statusLabel?.text = "A:$autoTapCount wait" }
-            return
-        }
-
-        val (mLeft, mRight) = span
-        val leftDiff = abs(mLeft - learnedLeft)
-        val rightDiff = abs(mRight - learnedRight)
-
-        val service = BotAccessibilityService.instance
-        if (service == null) {
-            mainHandler.post { statusLabel?.text = "Acc=OFF" }
-            return
-        }
-
-        if (leftDiff <= matchTolerancePx && rightDiff <= matchTolerancePx) {
-            lastAutoTapTime = now
-            lastTapTime = now
-            autoTapCount++
-            stackStepPx = (stackStepPx + 6).coerceAtMost(84)
-            val tapX = ((learnedLeft + learnedRight) / 2f)
-            val tapY = screenHeight * 0.75f
-            mainHandler.post {
-                service.tapAt(tapX, tapY)
-                statusLabel?.text = "A:$autoTapCount TAP"
-            }
-        } else {
-            mainHandler.post {
-                statusLabel?.text = "A:$autoTapCount L:$leftDiff R:$rightDiff"
-            }
         }
     }
 
@@ -371,7 +436,15 @@ class BotForegroundService : Service() {
                 autoBtn?.text = "Auto"
                 autoBtn?.setBackgroundColor(Color.parseColor("#2E7D32"))
                 isLearned = false
-                stackStepPx = 0
+                learnedSpan = null
+                currentStackY = -1
+                consecutiveHits = 0
+                lastPrevCenterDiff = 9999
+                pendingLearnBitmap?.recycle()
+                pendingLearnBitmap = null
+                prevWatchBitmap?.recycle()
+                prevWatchBitmap = null
+                watchArmedAtMs = System.currentTimeMillis()
                 isWatchingYou = true
                 text = "Watching..."
                 statusLabel?.text = "١ دانە خۆت = بکە"
@@ -402,6 +475,8 @@ class BotForegroundService : Service() {
                     return@setOnClickListener
                 }
                 isAutoPlaying = !isAutoPlaying
+                consecutiveHits = 0
+                lastPrevCenterDiff = 9999
                 if (isAutoPlaying) {
                     autoTapCount = 0
                     text = "Stop"
@@ -452,7 +527,7 @@ class BotForegroundService : Service() {
         ).apply {
             gravity = Gravity.TOP or Gravity.START
             x = 24
-            y = 180
+            y = 120
         }
 
         container.setOnTouchListener(object : View.OnTouchListener {
@@ -511,10 +586,10 @@ class BotForegroundService : Service() {
         isAutoPlaying = false
         isWatchingYou = false
         isRunning = false
-        prevBitmap?.recycle()
-        prevBitmap = null
-        lastBitmap?.recycle()
-        lastBitmap = null
+        pendingLearnBitmap?.recycle()
+        pendingLearnBitmap = null
+        prevWatchBitmap?.recycle()
+        prevWatchBitmap = null
         virtualDisplay?.release()
         imageReader?.close()
         mediaProjection?.stop()

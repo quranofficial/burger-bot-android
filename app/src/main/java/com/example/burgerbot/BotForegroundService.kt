@@ -227,7 +227,7 @@ class BotForegroundService : Service() {
             lastTapTime = now
             val tapX = ((bLeft + bRight) / 2f)
             val tapY = screenHeight * 0.75f
-            captureHandler?.postDelayed({
+            captureHandler.postDelayed({
                 BotAccessibilityService.instance?.tapAt(tapX, tapY)
             }, tapDelayMs)
             mainHandler.post {
